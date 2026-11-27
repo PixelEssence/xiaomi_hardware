@@ -36,8 +36,10 @@ constexpr std::array<EffectMapping, 7> kEffects{{
         {Effect::HEAVY_CLICK, 0, 1},
         {Effect::TEXTURE_TICK, 5, 1},
 }};
-// Android's intensity setting scales the per-effect base.
+// Android's intensity setting scales the per-effect base. MEDIUM must stay
+// below STRONG or the "high" intensity setting has no audible effect.
 constexpr float kLightFactor = 0.6f;
+constexpr float kMediumFactor = 0.8f;
 constexpr float kStrongFactor = 1.6f;
 // Launcher and SystemUI taps arrive as PRIMITIVE_CLICK at scale 0.70 (keyboard
 // 0.62). HyperOS plays taps at full strength, so 0.70 maps to 1.0; smaller
@@ -65,6 +67,20 @@ Effect normalizeVendorEffect(Effect effect) {
         case 0x300a: return Effect::TICK;
         case 0x300b: return Effect::TEXTURE_TICK;
         default: return effect;
+    }
+}
+// Map an Android strength onto a per-effect base. Returns 0 for an invalid
+// strength so callers can reject it before touching the hardware.
+float strengthScale(EffectStrength strength, float base) {
+    switch (strength) {
+        case EffectStrength::LIGHT:
+            return base * kLightFactor;
+        case EffectStrength::MEDIUM:
+            return base * kMediumFactor;
+        case EffectStrength::STRONG:
+            return std::min(1.0f, base * kStrongFactor);
+        default:
+            return 0;
     }
 }
 // The stock driver maps 0..0x3fff to gain 30, then (value-0x3fff)/128,
@@ -190,6 +206,7 @@ Vibrator::Vibrator() {
             }
         }
     }
+    buildSupportedEffects();
     mWorker = std::thread(&Vibrator::run, this);
 }
 Vibrator::~Vibrator() {
@@ -210,8 +227,11 @@ Vibrator::~Vibrator() {
 }
 // Bound finite streams to ten seconds. Refills never exceed available ring space.
 int Vibrator::streamDuration(const effect_stream* stream) const {
-    if (!mWavePeriod || !stream || !stream->data || stream->play_rate_hz != 24000 ||
-        stream->length == 0 || stream->length > 240000) return 0;
+    // Packaged and synthesized streams are playable only through the custom
+    // wave ABI; do not advertise them when either sysfs handle is unavailable.
+    if (!mWavePeriod || mWaveFd < 0 || mWaveStatusFd < 0 || !stream || !stream->data ||
+        stream->play_rate_hz != 24000 || stream->length == 0 || stream->length > 240000)
+        return 0;
     // One trailing zero is added only to signal EOF for period-aligned payloads.
     const unsigned int length = stream->length + (stream->length % mWavePeriod == 0);
     return (length + 23) / 24; // Nominal duration; completion follows hardware state.
@@ -400,7 +420,7 @@ ndk::ScopedAStatus Vibrator::getCapabilities(int32_t* out) {
     if (mResonantFrequency > 0) {
         *out |= CAP_GET_RESONANT_FREQUENCY;
         // The envelope model in PrimitiveSynth fits the stock drive-compensation
-        // table with a second-order actuator at Q 18.
+        // table with a second-order actuator at the shared kActuatorQ.
         *out |= CAP_GET_Q_FACTOR;
     }
     return ndk::ScopedAStatus::ok();
@@ -430,6 +450,18 @@ ndk::ScopedAStatus Vibrator::on(int32_t ms, const std::shared_ptr<IVibratorCallb
     }
     return start(std::move(steps), cb);
 }
+ndk::ScopedAStatus Vibrator::playStream(const effect_stream* stream, float scale,
+                                        const std::shared_ptr<IVibratorCallback>& cb,
+                                        int32_t* out) {
+    if (!stream || !std::isfinite(scale) || scale <= 0) return unsupported();
+    const int duration = streamDuration(stream);
+    if (!duration) return unsupported();
+    // int8 samples are scaled here; keep the factor in range so a future caller
+    // cannot overflow the sample conversion.
+    auto status = start({{193, duration, std::min(scale, 1.0f), 0, stream}}, cb);
+    if (status.isOk()) *out = duration;
+    return status;
+}
 ndk::ScopedAStatus Vibrator::perform(Effect e, EffectStrength strength,
                                      const std::shared_ptr<IVibratorCallback>& cb, int32_t* out) {
     *out = 0;
@@ -439,17 +471,15 @@ ndk::ScopedAStatus Vibrator::perform(Effect e, EffectStrength strength,
     // Values above TEXTURE_TICK are not standard effects. Prefer a waveform
     // installed for that exact ID (/vendor/etc/vibrator/effect_<id>.bin or
     // /odm/etc/vibrator/effect_<id>.bin), then fall back to the closest
-    // native effect for the RichTap IDs the OPlus HAL knows about.
+    // native effect for the RichTap IDs the OPlus HAL knows about. Unknown
+    // IDs are rejected before any hardware access.
     if (static_cast<int32_t>(e) > static_cast<int32_t>(Effect::TEXTURE_TICK)) {
         const auto* stream = get_effect_stream_exact(static_cast<uint32_t>(e));
-        const int duration = streamDuration(stream);
-        if (duration) {
-            const float scale = strength == EffectStrength::LIGHT ? kLightFactor : 1.0f;
-            auto status = start({{193, duration, scale, 0, stream}}, cb);
-            if (status.isOk()) *out = duration;
-            return status;
-        }
+        if (streamDuration(stream))
+            return playStream(stream, strengthScale(strength, 1.0f), cb, out);
         e = normalizeVendorEffect(e);
+        if (static_cast<int32_t>(e) > static_cast<int32_t>(Effect::TEXTURE_TICK))
+            return unsupported();
     }
     const Effect effect = e;
     const auto mapping =
@@ -459,37 +489,12 @@ ndk::ScopedAStatus Vibrator::perform(Effect e, EffectStrength strength,
         // Standard effects outside the tuned table (for example ringtone
         // patterns) can be supplied as /vendor/etc/vibrator/effect_<id>.bin.
         const auto* stream = get_effect_stream_exact(static_cast<uint32_t>(e));
-        const int duration = streamDuration(stream);
-        if (!duration) return unsupported();
-        const float streamScale = strength == EffectStrength::LIGHT ? kLightFactor : 1.0f;
-        auto status = start({{193, duration, streamScale, 0, stream}}, cb);
-        if (status.isOk()) *out = duration;
-        return status;
+        return playStream(stream, strengthScale(strength, 1.0f), cb, out);
     }
     const int id = mapping->ramId;
-    float scale;
-    switch (strength) {
-        // Stock playEffect drives magnitude 16384 * strength + 16383, which the
-        // driver maps to gain 128 * strength.
-        case EffectStrength::LIGHT:
-            scale = mapping->base * kLightFactor;
-            break;
-        case EffectStrength::MEDIUM:
-            scale = mapping->base;
-            break;
-        case EffectStrength::STRONG:
-            scale = std::min(1.0f, mapping->base * kStrongFactor);
-            break;
-        default:
-            return unsupported();
-    }
+    const float scale = strengthScale(strength, mapping->base);
     const auto* stream = mEffectStreams[std::distance(kEffects.begin(), mapping)];
-    if (stream) {
-        const int duration = streamDuration(stream);
-        auto status = start({{193, duration, scale, 0, stream}}, cb);
-        if (status.isOk()) *out = duration;
-        return status;
-    }
+    if (stream) return playStream(stream, scale, cb, out);
     // Alioth packages HyperOS feedbackNegativeLight as effect_1.bin, used above.
     // Without it: stock RAM 1 packs two pulses about 9 ms apart, which reads
     // as one tap, so compose two CLICK waveforms with distinct onsets.
@@ -506,19 +511,27 @@ ndk::ScopedAStatus Vibrator::perform(Effect e, EffectStrength strength,
     return status;
 }
 ndk::ScopedAStatus Vibrator::getSupportedEffects(std::vector<Effect>* out) {
-    out->clear();
-    for (const auto& mapping : kEffects) out->push_back(mapping.effect);
-    // Report the RichTap prebaked IDs we translate so apps can query support
-    // before playing them. perform() accepts the same set.
-    out->insert(out->end(), kVendorEffects.begin(), kVendorEffects.end());
-    // Ringtone patterns are advertised only when a packaged waveform exists,
-    // so the framework can fall back for the ones this device does not ship.
+    // Built once in the constructor; copying keeps concurrent callers safe.
+    *out = mSupportedEffects;
+    return ndk::ScopedAStatus::ok();
+}
+void Vibrator::buildSupportedEffects() {
+    mSupportedEffects.clear();
+    // Every tuned effect has a RAM fallback; streams only change the output.
+    for (const auto& mapping : kEffects) mSupportedEffects.push_back(mapping.effect);
+    // RichTap IDs are playable when they translate to a native effect or have
+    // an exact packaged waveform.
+    for (const Effect effect : kVendorEffects) {
+        if (normalizeVendorEffect(effect) != effect ||
+            streamDuration(get_effect_stream_exact(static_cast<uint32_t>(effect))))
+            mSupportedEffects.push_back(effect);
+    }
+    // Standard effects outside the table are advertised only with a waveform.
     for (int32_t id = static_cast<int32_t>(Effect::RINGTONE_1);
          id < static_cast<int32_t>(Effect::TEXTURE_TICK); ++id) {
         if (streamDuration(get_effect_stream_exact(static_cast<uint32_t>(id))))
-            out->push_back(static_cast<Effect>(id));
+            mSupportedEffects.push_back(static_cast<Effect>(id));
     }
-    return ndk::ScopedAStatus::ok();
 }
 ndk::ScopedAStatus Vibrator::setAmplitude(float amplitude) {
     if (!std::isfinite(amplitude) || amplitude <= 0 || amplitude > 1) return invalid();
@@ -610,9 +623,9 @@ ndk::ScopedAStatus Vibrator::getResonantFrequency(float* out) {
 }
 ndk::ScopedAStatus Vibrator::getQFactor(float* out) {
     if (mResonantFrequency <= 0) return unsupported();
-    // Fitted to the stock vibratorfeature drive-compensation table; the same
-    // model damps the synthesized SPIN/RISE/FALL envelopes.
-    *out = 18.0f;
+    // No AW8697/LRA datasheet Q is available; this is fitted to the stock
+    // vibratorfeature drive-compensation table and shared with PrimitiveSynth.
+    *out = alioth::haptics::kActuatorQ;
     return ndk::ScopedAStatus::ok();
 }
 ndk::ScopedAStatus Vibrator::getFrequencyResolution(float*) {

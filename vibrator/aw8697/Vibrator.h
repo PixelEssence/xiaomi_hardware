@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 namespace aidl::android::hardware::vibrator {
 class Vibrator final : public BnVibrator {
   public:
@@ -53,6 +54,10 @@ class Vibrator final : public BnVibrator {
         const effect_stream* stream = nullptr;
     };
     ndk::ScopedAStatus start(std::vector<Step> steps, std::shared_ptr<IVibratorCallback> callback);
+    ndk::ScopedAStatus playStream(const effect_stream* stream, float scale,
+                                  const std::shared_ptr<IVibratorCallback>& callback,
+                                  int32_t* out);
+    void buildSupportedEffects();
     bool writeWave(const effect_stream& stream, float scale, size_t* offset);
     int streamDuration(const effect_stream* stream) const;
     bool upload(int effect, int duration, float scale, int* actualDuration);
@@ -80,6 +85,9 @@ class Vibrator final : public BnVibrator {
     bool mActiveConstant = false;
     float mAmplitude = 1;
     float mResonantFrequency = 0;
+    // Filled once during construction, then read-only so concurrent HAL calls
+    // need no lock.
+    std::vector<Effect> mSupportedEffects;
     uint64_t mGeneration = 0;
     std::vector<Step> mSteps;
     std::shared_ptr<IVibratorCallback> mCallback;

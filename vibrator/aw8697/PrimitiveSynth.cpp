@@ -7,7 +7,7 @@ namespace alioth::haptics {
 namespace {
 constexpr double kRate = 24000;
 constexpr double kPi = 3.14159265358979323846;
-constexpr double kQ = 18;
+constexpr double kQ = kActuatorQ;
 constexpr double kDampingGain = 30;
 
 double resonance(float hz) {
