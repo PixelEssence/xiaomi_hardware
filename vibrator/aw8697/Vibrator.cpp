@@ -43,6 +43,30 @@ constexpr float kStrongFactor = 1.6f;
 // 0.62). HyperOS plays taps at full strength, so 0.70 maps to 1.0; smaller
 // scales such as slider ticks keep their proportions.
 constexpr float kCompositionGain = 1 / 0.7f;
+// AAC/RichTap prebaked IDs used by the OPlus HAL. Apps built against the
+// RichTap SDK can request these through VibrationEffect.createPrebaked(); map
+// them onto the closest native effect instead of rejecting the request.
+constexpr std::array<Effect, 7> kVendorEffects{{
+        static_cast<Effect>(0x1001),
+        static_cast<Effect>(0x3001),
+        static_cast<Effect>(0x3002),
+        static_cast<Effect>(0x3004),
+        static_cast<Effect>(0x3009),
+        static_cast<Effect>(0x300a),
+        static_cast<Effect>(0x300b),
+}};
+Effect normalizeVendorEffect(Effect effect) {
+    switch (static_cast<int32_t>(effect)) {
+        case 0x1001: return Effect::DOUBLE_CLICK;
+        case 0x3001: return Effect::THUD;
+        case 0x3002: return Effect::HEAVY_CLICK;
+        case 0x3004: return Effect::POP;
+        case 0x3009: return Effect::CLICK;
+        case 0x300a: return Effect::TICK;
+        case 0x300b: return Effect::TEXTURE_TICK;
+        default: return effect;
+    }
+}
 // The stock driver maps 0..0x3fff to gain 30, then (value-0x3fff)/128,
 // with 0x7fff selecting gain 128. Invert that encoding rather than passing
 // a linear Android amplitude, which collapses all values <= 0.5 to gain 30.
@@ -373,7 +397,12 @@ ndk::ScopedAStatus Vibrator::getCapabilities(int32_t* out) {
     *out = CAP_ON_CALLBACK | CAP_PERFORM_CALLBACK;
     if (mGainFd >= 0) *out |= CAP_AMPLITUDE_CONTROL;
     *out |= CAP_COMPOSE_EFFECTS;
-    if (mResonantFrequency > 0) *out |= CAP_GET_RESONANT_FREQUENCY;
+    if (mResonantFrequency > 0) {
+        *out |= CAP_GET_RESONANT_FREQUENCY;
+        // The envelope model in PrimitiveSynth fits the stock drive-compensation
+        // table with a second-order actuator at Q 18.
+        *out |= CAP_GET_Q_FACTOR;
+    }
     return ndk::ScopedAStatus::ok();
 }
 ndk::ScopedAStatus Vibrator::off() {
@@ -404,10 +433,39 @@ ndk::ScopedAStatus Vibrator::on(int32_t ms, const std::shared_ptr<IVibratorCallb
 ndk::ScopedAStatus Vibrator::perform(Effect e, EffectStrength strength,
                                      const std::shared_ptr<IVibratorCallback>& cb, int32_t* out) {
     *out = 0;
+    if (strength != EffectStrength::LIGHT && strength != EffectStrength::MEDIUM &&
+        strength != EffectStrength::STRONG)
+        return unsupported();
+    // Values above TEXTURE_TICK are not standard effects. Prefer a waveform
+    // installed for that exact ID (/vendor/etc/vibrator/effect_<id>.bin or
+    // /odm/etc/vibrator/effect_<id>.bin), then fall back to the closest
+    // native effect for the RichTap IDs the OPlus HAL knows about.
+    if (static_cast<int32_t>(e) > static_cast<int32_t>(Effect::TEXTURE_TICK)) {
+        const auto* stream = get_effect_stream_exact(static_cast<uint32_t>(e));
+        const int duration = streamDuration(stream);
+        if (duration) {
+            const float scale = strength == EffectStrength::LIGHT ? kLightFactor : 1.0f;
+            auto status = start({{193, duration, scale, 0, stream}}, cb);
+            if (status.isOk()) *out = duration;
+            return status;
+        }
+        e = normalizeVendorEffect(e);
+    }
+    const Effect effect = e;
     const auto mapping =
             std::find_if(kEffects.begin(), kEffects.end(),
-                         [e](const EffectMapping& entry) { return entry.effect == e; });
-    if (mapping == kEffects.end()) return unsupported();
+                         [effect](const EffectMapping& entry) { return entry.effect == effect; });
+    if (mapping == kEffects.end()) {
+        // Standard effects outside the tuned table (for example ringtone
+        // patterns) can be supplied as /vendor/etc/vibrator/effect_<id>.bin.
+        const auto* stream = get_effect_stream_exact(static_cast<uint32_t>(e));
+        const int duration = streamDuration(stream);
+        if (!duration) return unsupported();
+        const float streamScale = strength == EffectStrength::LIGHT ? kLightFactor : 1.0f;
+        auto status = start({{193, duration, streamScale, 0, stream}}, cb);
+        if (status.isOk()) *out = duration;
+        return status;
+    }
     const int id = mapping->ramId;
     float scale;
     switch (strength) {
@@ -435,7 +493,7 @@ ndk::ScopedAStatus Vibrator::perform(Effect e, EffectStrength strength,
     // Alioth packages HyperOS feedbackNegativeLight as effect_1.bin, used above.
     // Without it: stock RAM 1 packs two pulses about 9 ms apart, which reads
     // as one tap, so compose two CLICK waveforms with distinct onsets.
-    if (e == Effect::DOUBLE_CLICK) {
+    if (effect == Effect::DOUBLE_CLICK) {
         constexpr int kDoubleClickGapMs = 80;
         auto status = start({{id, mDurations[id], scale, 0},
                              {id, mDurations[id], scale, kDoubleClickGapMs}},
@@ -450,6 +508,16 @@ ndk::ScopedAStatus Vibrator::perform(Effect e, EffectStrength strength,
 ndk::ScopedAStatus Vibrator::getSupportedEffects(std::vector<Effect>* out) {
     out->clear();
     for (const auto& mapping : kEffects) out->push_back(mapping.effect);
+    // Report the RichTap prebaked IDs we translate so apps can query support
+    // before playing them. perform() accepts the same set.
+    out->insert(out->end(), kVendorEffects.begin(), kVendorEffects.end());
+    // Ringtone patterns are advertised only when a packaged waveform exists,
+    // so the framework can fall back for the ones this device does not ship.
+    for (int32_t id = static_cast<int32_t>(Effect::RINGTONE_1);
+         id < static_cast<int32_t>(Effect::TEXTURE_TICK); ++id) {
+        if (streamDuration(get_effect_stream_exact(static_cast<uint32_t>(id))))
+            out->push_back(static_cast<Effect>(id));
+    }
     return ndk::ScopedAStatus::ok();
 }
 ndk::ScopedAStatus Vibrator::setAmplitude(float amplitude) {
@@ -540,8 +608,12 @@ ndk::ScopedAStatus Vibrator::getResonantFrequency(float* out) {
     *out = mResonantFrequency;
     return ndk::ScopedAStatus::ok();
 }
-ndk::ScopedAStatus Vibrator::getQFactor(float*) {
-    return unsupported();
+ndk::ScopedAStatus Vibrator::getQFactor(float* out) {
+    if (mResonantFrequency <= 0) return unsupported();
+    // Fitted to the stock vibratorfeature drive-compensation table; the same
+    // model damps the synthesized SPIN/RISE/FALL envelopes.
+    *out = 18.0f;
+    return ndk::ScopedAStatus::ok();
 }
 ndk::ScopedAStatus Vibrator::getFrequencyResolution(float*) {
     return unsupported();

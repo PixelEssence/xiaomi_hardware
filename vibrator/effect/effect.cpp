@@ -40,8 +40,10 @@
 #include <fstream>
 #include <iostream>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <mutex>
+#include <string>
 
 #include "effect.h"
 
@@ -57,25 +59,33 @@ std::unordered_map<uint32_t, effect_stream> sEffectStreams;
 std::unordered_map<uint32_t, effect_stream> sExactStreams;
 std::unordered_map<uint32_t, std::vector<int8_t>> sEffectFifoData;
 std::unordered_map<uint32_t, std::vector<int8_t>> sExactFifoData;
+// Avoid retrying the same missing vendor waveform on every perform() call.
+std::unordered_set<uint32_t> sMissingStreams;
 
 std::unique_ptr<effect_stream> readEffectStreamFromFile(uint32_t uniqueEffectId) {
+    const uint32_t effectId = uniqueEffectId & ~kPrimitiveMask;
+    const std::string name =
+            ((uniqueEffectId & kPrimitiveMask) != 0 ? "primitive_effect_" : "effect_") +
+            std::to_string(effectId) + ".bin";
+    // Vendor effects normally live on /vendor, but /odm is the natural place
+    // for device-specific RichTap waveforms (the OPlus HAL reads them there).
+    constexpr const char* kDirectories[] = {"/vendor/etc/vibrator", "/odm/etc/vibrator"};
     std::filesystem::path filePath;
-
-    uint32_t effectId = uniqueEffectId & ~kPrimitiveMask;
-
-    if ((uniqueEffectId & kPrimitiveMask) != 0) {
-        filePath = "/vendor/etc/vibrator/primitive_effect_" + std::to_string(effectId) + ".bin";
-    } else {
-        filePath = "/vendor/etc/vibrator/effect_" + std::to_string(effectId) + ".bin";
+    std::ifstream data;
+    for (const char* directory : kDirectories) {
+        filePath = std::filesystem::path(directory) / name;
+        data.clear();
+        data.open(filePath.c_str(), std::ios::in | std::ios::binary);
+        if (data.is_open()) break;
     }
-
-    LOG(VERBOSE) << "Reading fifo data for effect " << effectId << " from " << filePath;
-
-    std::ifstream data(filePath, std::ios::in | std::ios::binary);
     if (!data.is_open()) {
-        LOG(ERROR) << "Failed to open " << filePath << " for effect " << effectId;
+        // Packaged waveforms are optional: the HAL falls back to RAM effects.
+        LOG(VERBOSE) << "No " << name << " under /vendor/etc/vibrator or "
+                     << "/odm/etc/vibrator for effect " << uniqueEffectId;
         return nullptr;
     }
+
+    LOG(VERBOSE) << "Reading fifo data for effect " << uniqueEffectId << " from " << filePath;
 
     std::error_code error;
     const auto fileSize = std::filesystem::file_size(filePath, error);
@@ -115,8 +125,12 @@ const struct effect_stream* get_effect_stream_exact(uint32_t effectId) {
     std::lock_guard lock(sEffectMutex);
     auto it = sExactStreams.find(effectId);
     if (it != sExactStreams.end()) return &it->second;
+    if (sMissingStreams.count(effectId)) return nullptr;
     auto stream = readEffectStreamFromFile(effectId);
-    if (!stream) return nullptr;
+    if (!stream) {
+        sMissingStreams.insert(effectId);
+        return nullptr;
+    }
     return &sExactStreams.emplace(effectId, *stream).first->second;
 }
 
